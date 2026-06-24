@@ -1,0 +1,32 @@
+{
+  "name": "SareeKart",
+  "version": "1.0.0",
+  "description": "Premium E-Commerce Platform for Sarees",
+  "main": "backend/src/index.js",
+  "scripts": {
+    "setup": "bash setup.sh",
+    "start": "docker-compose up -d",
+    "stop": "docker-compose down",
+    "logs": "docker-compose logs -f",
+    "backend-dev": "cd backend && npm run dev",
+    "frontend-dev": "cd frontend && npm start",
+    "backend-test": "cd backend && npm test",
+    "frontend-test": "cd frontend && npm test",
+    "build": "docker-compose build",
+    "rebuild": "docker-compose build --no-cache",
+    "clean": "docker-compose down -v",
+    "status": "docker-compose ps"
+  },
+  "keywords": [
+    "saree",
+    "ecommerce",
+    "full-stack",
+    "react",
+    "node",
+    "postgres",
+    "kubernetes",
+    "docker"
+  ],
+  "author": "SareeKart Team",
+  "license": "MIT"
+}

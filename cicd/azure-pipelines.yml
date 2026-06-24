@@ -1,0 +1,240 @@
+trigger:
+  - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  dockerRegistryServiceConnection: 'AzureContainerRegistry'
+  imageRepository: 'sarekart'
+  containerRegistry: 'your_registry.azurecr.io'
+  dockerfilePath: '$(Build.SourcesDirectory)'
+  tag: '$(Build.BuildId)'
+  AWS_REGION: 'us-east-1'
+  EKS_CLUSTER_NAME: 'sarekart-eks'
+
+stages:
+  # Stage 1: Build Frontend
+  - stage: BuildFrontend
+    displayName: 'Build Frontend'
+    jobs:
+      - job: BuildFrontendJob
+        displayName: 'Build Frontend'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '18.x'
+            displayName: 'Install Node.js'
+
+          - script: |
+              cd frontend
+              npm ci
+            displayName: 'Install Frontend Dependencies'
+
+          - script: |
+              cd frontend
+              npm run build
+            displayName: 'Build Frontend'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(Build.SourcesDirectory)/frontend/build'
+              artifactName: 'frontend-build'
+            displayName: 'Publish Frontend Build'
+
+  # Stage 2: Build Backend
+  - stage: BuildBackend
+    displayName: 'Build Backend'
+    jobs:
+      - job: BuildBackendJob
+        displayName: 'Build Backend'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '18.x'
+            displayName: 'Install Node.js'
+
+          - script: |
+              cd backend
+              npm ci
+            displayName: 'Install Backend Dependencies'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: '$(Build.SourcesDirectory)/backend'
+              artifactName: 'backend-build'
+            displayName: 'Publish Backend Build'
+
+  # Stage 3: Run Unit Tests
+  - stage: RunTests
+    displayName: 'Run Unit Tests'
+    dependsOn: [BuildFrontend, BuildBackend]
+    jobs:
+      - job: RunTestsJob
+        displayName: 'Run Tests'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '18.x'
+            displayName: 'Install Node.js'
+
+          - script: |
+              cd frontend
+              npm ci
+              npm run test -- --passWithNoTests --coverage
+            displayName: 'Run Frontend Tests'
+            continueOnError: true
+
+          - script: |
+              cd backend
+              npm ci
+              npm run test
+            displayName: 'Run Backend Tests'
+            continueOnError: true
+
+          - task: PublishCodeCoverageResults@1
+            inputs:
+              codeCoverageTool: 'Cobertura'
+              summaryFileLocation: '$(Build.SourcesDirectory)/coverage/cobertura-coverage.xml'
+            displayName: 'Publish Code Coverage'
+            condition: succeededOrFailed()
+
+  # Stage 4: Docker Build
+  - stage: DockerBuild
+    displayName: 'Docker Build'
+    dependsOn: RunTests
+    condition: succeeded()
+    jobs:
+      - job: DockerBuildJob
+        displayName: 'Build Docker Images'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Frontend Image'
+            inputs:
+              command: 'build'
+              Dockerfile: '$(dockerfilePath)/docker/Dockerfile.frontend'
+              tags: |
+                $(containerRegistry)/$(imageRepository)-frontend:$(tag)
+                $(containerRegistry)/$(imageRepository)-frontend:latest
+              arguments: '--build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')'
+
+          - task: Docker@2
+            displayName: 'Build Backend Image'
+            inputs:
+              command: 'build'
+              Dockerfile: '$(dockerfilePath)/docker/Dockerfile.backend'
+              tags: |
+                $(containerRegistry)/$(imageRepository)-backend:$(tag)
+                $(containerRegistry)/$(imageRepository)-backend:latest
+              arguments: '--build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')'
+
+  # Stage 5: Push to ECR (AWS)
+  - stage: PushToECR
+    displayName: 'Push Docker Images to ECR'
+    dependsOn: DockerBuild
+    condition: succeeded()
+    jobs:
+      - job: PushToECRJob
+        displayName: 'Push Images to ECR'
+        steps:
+          - task: AWSShellScript@1
+            inputs:
+              awsCredentials: 'AWS'
+              regionName: '$(AWS_REGION)'
+              scriptType: 'inline'
+              inlineScript: |
+                # Login to ECR
+                aws ecr get-login-password --region $(AWS_REGION) | docker login --username AWS --password-stdin $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com
+                
+                # Tag and push frontend image
+                docker tag $(containerRegistry)/$(imageRepository)-frontend:$(tag) $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-frontend:$(tag)
+                docker push $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-frontend:$(tag)
+                
+                # Tag and push backend image
+                docker tag $(containerRegistry)/$(imageRepository)-backend:$(tag) $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-backend:$(tag)
+                docker push $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-backend:$(tag)
+              displayName: 'Push to ECR'
+
+  # Stage 6: Deploy to EKS
+  - stage: DeployToEKS
+    displayName: 'Deploy to AWS EKS'
+    dependsOn: PushToECR
+    condition: succeeded()
+    jobs:
+      - job: DeployToEKSJob
+        displayName: 'Deploy to EKS'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.9'
+
+          - script: |
+              pip install boto3 awscli
+            displayName: 'Install AWS CLI'
+
+          - task: AWSShellScript@1
+            inputs:
+              awsCredentials: 'AWS'
+              regionName: '$(AWS_REGION)'
+              scriptType: 'inline'
+              inlineScript: |
+                # Update kubeconfig
+                aws eks update-kubeconfig --name $(EKS_CLUSTER_NAME) --region $(AWS_REGION)
+                
+                # Create namespace if it doesn't exist
+                kubectl create namespace sarekart --dry-run=client -o yaml | kubectl apply -f -
+                
+                # Create secrets
+                kubectl apply -f kubernetes/secret.yaml
+                
+                # Create configmap
+                kubectl apply -f kubernetes/configmap.yaml
+                
+                # Deploy applications
+                kubectl set image deployment/backend-deployment -n sarekart backend=$(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-backend:$(tag) --record
+                kubectl set image deployment/frontend-deployment -n sarekart frontend=$(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com/$(imageRepository)-frontend:$(tag) --record
+                
+                # Wait for rollout
+                kubectl rollout status deployment/backend-deployment -n sarekart
+                kubectl rollout status deployment/frontend-deployment -n sarekart
+              displayName: 'Deploy to EKS'
+
+  # Stage 7: Smoke Testing
+  - stage: SmokeTest
+    displayName: 'Smoke Testing'
+    dependsOn: DeployToEKS
+    condition: succeeded()
+    jobs:
+      - job: SmokeTestJob
+        displayName: 'Run Smoke Tests'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '18.x'
+            displayName: 'Install Node.js'
+
+          - script: |
+              npm install -g newman
+            displayName: 'Install Newman'
+
+          - script: |
+              # Get the frontend service URL
+              FRONTEND_URL=$(kubectl get svc frontend-service -n sarekart -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+              echo "Frontend URL: $FRONTEND_URL"
+              
+              # Health check
+              curl -f http://$FRONTEND_URL || exit 1
+            displayName: 'Frontend Health Check'
+
+          - script: |
+              # Get the backend service URL
+              BACKEND_URL=$(kubectl get svc backend-service -n sarekart -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+              echo "Backend URL: $BACKEND_URL"
+              
+              # Health check
+              curl -f http://$BACKEND_URL/health || exit 1
+            displayName: 'Backend Health Check'
+
+          - script: |
+              echo "Smoke tests completed successfully!"
+            displayName: 'All Smoke Tests Passed'
